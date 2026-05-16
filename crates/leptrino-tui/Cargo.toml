@@ -1,0 +1,25 @@
+[package]
+name = "leptrino-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Terminal UI viewer for Leptrino 6-axis force/torque sensors"
+
+[features]
+default = ["tui"]
+# Gates the actual TUI binary and its ratatui dependency. With
+# `--no-default-features` this crate has no targets to build.
+tui = ["dep:ratatui"]
+
+[dependencies]
+leptrino = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+ratatui = { version = "0.29", optional = true }
+
+[[bin]]
+name = "leptrino-tui"
+path = "src/main.rs"
+required-features = ["tui"]

@@ -1,0 +1,39 @@
+[package]
+name = "leptrino"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Rust driver for Leptrino 6-axis force/torque sensors (CFS series) over RS-422/USB-serial"
+
+[dependencies]
+leptrino-protocol = { workspace = true }
+serialport = { workspace = true }
+thiserror = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+env_logger = "0.11"
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+
+[[example]]
+name = "stream"
+path = "examples/stream.rs"
+
+[[example]]
+name = "single"
+path = "examples/single.rs"
+
+[[example]]
+name = "info"
+path = "examples/info.rs"
+
+[[example]]
+name = "zero"
+path = "examples/zero.rs"
+
+[[example]]
+name = "dump"
+path = "examples/dump.rs"

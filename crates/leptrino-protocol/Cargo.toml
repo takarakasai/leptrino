@@ -1,0 +1,14 @@
+[package]
+name = "leptrino-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pure protocol layer for Leptrino 6-axis force/torque sensors (CFS series, RS-422)"
+
+[features]
+default = []
+alloc = []
+
+[dependencies]

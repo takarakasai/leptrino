@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/leptrino-protocol",
+    "crates/leptrino",
+    "crates/leptrino-tui",
+]
+# `cargo build` / `cargo test` without `--workspace` or `-p` skips the TUI.
+# Build it explicitly with: `cargo build -p leptrino-tui`
+#                       or: `cargo install --path crates/leptrino-tui`
+default-members = [
+    "crates/leptrino-protocol",
+    "crates/leptrino",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Takara Kasai <takara.kasai@gmail.com>"]
+repository = "https://github.com/kasai-takara/leptrino-rs"
+
+[workspace.dependencies]
+leptrino-protocol = { path = "crates/leptrino-protocol", version = "0.1.0" }
+leptrino = { path = "crates/leptrino", version = "0.1.0" }
+serialport = "4"
+thiserror = "2"
+log = "0.4"
