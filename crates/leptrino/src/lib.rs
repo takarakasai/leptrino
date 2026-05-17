@@ -24,7 +24,7 @@
 pub mod driver;
 pub mod error;
 
-pub use driver::{DEFAULT_BAUD, Leptrino};
+pub use driver::{DEFAULT_BAUD, Leptrino, ProductInfo};
 pub use error::{Error, Result};
 
 /// Re-export of the protocol crate for users who want to drop down to raw frames.

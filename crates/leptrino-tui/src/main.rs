@@ -13,6 +13,8 @@
 //!   l                toggle low-pass filter on/off
 //!   + / =            increase LPF cutoff
 //!   - / _            decrease LPF cutoff
+//!   i                send CMD_GET_INF  (1-Q-1-A: product info)
+//!   m                send CMD_GET_LIMIT (1-Q-1-A: rated capacity per axis)
 
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
@@ -21,14 +23,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use clap::Parser;
 use leptrino::protocol::ForceTorqueRaw;
-use leptrino::{DEFAULT_BAUD, Leptrino};
+use leptrino::{DEFAULT_BAUD, Leptrino, ProductInfo};
 use ratatui::{
     DefaultTerminal, Frame,
     crossterm::event::{self, Event, KeyCode, KeyEventKind},
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Gauge, Paragraph},
+    widgets::{Block, Borders, Clear, Gauge, Paragraph, Wrap},
 };
 
 /// Allowed range for the LPF cutoff in Hz.
@@ -74,13 +76,28 @@ enum SensorEvent {
     },
     Notice(String),
     Error(String),
+    InfoResult(ProductInfo),
+    LimitResult([f32; 6]),
+    QueryFailed(String),
 }
 
 enum UiCommand {
     Tare,
     ClearTare,
     Restart,
+    QueryInfo,
+    QueryLimit,
     Quit,
+}
+
+#[derive(Debug, Clone)]
+enum Popup {
+    None,
+    InfoLoading,
+    LimitLoading,
+    InfoResult(ProductInfo),
+    LimitResult([f32; 6]),
+    QueryError(String),
 }
 
 struct App {
@@ -99,6 +116,15 @@ struct App {
     filt: [f32; 6],
     filt_initialized: bool,
     last_sample_at: Option<Instant>,
+
+    /// Modal overlay; non-`None` blocks normal key handling.
+    popup: Popup,
+
+    /// Latest rated capacity for SI conversion (from `--rated` initially,
+    /// overwritten by the sensor on auto-query and `m`-key requests).
+    rated_active: Option<[f32; 6]>,
+    /// Cached product information (model / serial / firmware / output rate).
+    info: Option<ProductInfo>,
 }
 
 impl App {
@@ -110,6 +136,7 @@ impl App {
         } else {
             120.0
         };
+        let rated_active = args.rated;
         Self {
             args,
             latest: None,
@@ -124,6 +151,9 @@ impl App {
             filt: [0.0; 6],
             filt_initialized: false,
             last_sample_at: None,
+            popup: Popup::None,
+            rated_active,
+            info: None,
         }
     }
 
@@ -214,6 +244,35 @@ impl App {
                 self.last_notice = Some(s);
             }
             SensorEvent::Error(s) => self.last_error = Some(s),
+            SensorEvent::InfoResult(info) => {
+                // Open the popup only if the user initiated this query
+                // (i.e. popup is currently in the loading state). Auto-fetched
+                // info silently updates the cached value.
+                let user_initiated = matches!(self.popup, Popup::InfoLoading);
+                self.info = Some(info.clone());
+                if user_initiated {
+                    self.popup = Popup::InfoResult(info);
+                }
+                self.last_notice = Some("info received".into());
+            }
+            SensorEvent::LimitResult(limits) => {
+                let user_initiated = matches!(self.popup, Popup::LimitLoading);
+                self.rated_active = Some(limits);
+                // Filter state was based on raw counts, so SI display switches
+                // immediately — no re-seed needed.
+                if user_initiated {
+                    self.popup = Popup::LimitResult(limits);
+                }
+                self.last_notice = Some("rated limits received".into());
+            }
+            SensorEvent::QueryFailed(s) => {
+                // Only show the error popup if the user was actively waiting
+                // for a query result; otherwise just stash in the notice line.
+                if matches!(self.popup, Popup::InfoLoading | Popup::LimitLoading) {
+                    self.popup = Popup::QueryError(s.clone());
+                }
+                self.last_error = Some(s);
+            }
         }
     }
 }
@@ -267,6 +326,17 @@ fn run_app(
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
+
+                // If a popup is open: q/Esc quits, anything else dismisses it
+                // without firing the underlying action.
+                if !matches!(app.popup, Popup::None) {
+                    app.popup = Popup::None;
+                    if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
+                        return Ok(());
+                    }
+                    continue;
+                }
+
                 match key.code {
                     KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
                     KeyCode::Char('z') => {
@@ -281,6 +351,14 @@ fn run_app(
                     KeyCode::Char('l') => app.toggle_lpf(),
                     KeyCode::Char('+') | KeyCode::Char('=') => app.bump_cutoff(1),
                     KeyCode::Char('-') | KeyCode::Char('_') => app.bump_cutoff(-1),
+                    KeyCode::Char('i') => {
+                        app.popup = Popup::InfoLoading;
+                        let _ = cmd_tx.send(UiCommand::QueryInfo);
+                    }
+                    KeyCode::Char('m') => {
+                        app.popup = Popup::LimitLoading;
+                        let _ = cmd_tx.send(UiCommand::QueryLimit);
+                    }
                     _ => {}
                 }
             }
@@ -296,6 +374,26 @@ fn run_sensor(args: Args, ev_tx: Sender<SensorEvent>, cmd_rx: Receiver<UiCommand
             return;
         }
     };
+
+    // Best-effort: pull product info + rated limits BEFORE starting the
+    // stream, so the UI comes up with SI conversion ready. Either failure is
+    // recoverable — the user can pass --rated or press `m`/`i` to retry.
+    match sensor.read_product_info() {
+        Ok(info) => {
+            let _ = ev_tx.send(SensorEvent::InfoResult(info));
+        }
+        Err(e) => {
+            let _ = ev_tx.send(SensorEvent::Notice(format!("auto info query: {}", e)));
+        }
+    }
+    match sensor.read_rated_limits() {
+        Ok(limits) => {
+            let _ = ev_tx.send(SensorEvent::LimitResult(limits));
+        }
+        Err(e) => {
+            let _ = ev_tx.send(SensorEvent::Notice(format!("auto limit query: {}", e)));
+        }
+    }
 
     if let Err(e) = sensor.start_stream() {
         let _ = ev_tx.send(SensorEvent::Error(format!("start_stream failed: {}", e)));
@@ -324,6 +422,53 @@ fn run_sensor(args: Args, ev_tx: Sender<SensorEvent>, cmd_rx: Receiver<UiCommand
                         Err(e) => SensorEvent::Error(format!("restart: {}", e)),
                     };
                     let _ = ev_tx.send(msg);
+                }
+                Ok(UiCommand::QueryInfo) => {
+                    let result: Result<ProductInfo, String> = (|| {
+                        sensor
+                            .stop_stream()
+                            .map_err(|e| format!("stop_stream: {}", e))?;
+                        sensor
+                            .read_product_info()
+                            .map_err(|e| format!("read_product_info: {}", e))
+                    })();
+                    // Always try to resume streaming, even on failure.
+                    let resume_err = sensor.start_stream().err();
+                    match result {
+                        Ok(info) => {
+                            let _ = ev_tx.send(SensorEvent::InfoResult(info));
+                        }
+                        Err(e) => {
+                            let _ = ev_tx.send(SensorEvent::QueryFailed(e));
+                        }
+                    }
+                    if let Some(e) = resume_err {
+                        let _ = ev_tx
+                            .send(SensorEvent::Error(format!("resume after info: {}", e)));
+                    }
+                }
+                Ok(UiCommand::QueryLimit) => {
+                    let result: Result<[f32; 6], String> = (|| {
+                        sensor
+                            .stop_stream()
+                            .map_err(|e| format!("stop_stream: {}", e))?;
+                        sensor
+                            .read_rated_limits()
+                            .map_err(|e| format!("read_rated_limits: {}", e))
+                    })();
+                    let resume_err = sensor.start_stream().err();
+                    match result {
+                        Ok(limits) => {
+                            let _ = ev_tx.send(SensorEvent::LimitResult(limits));
+                        }
+                        Err(e) => {
+                            let _ = ev_tx.send(SensorEvent::QueryFailed(e));
+                        }
+                    }
+                    if let Some(e) = resume_err {
+                        let _ = ev_tx
+                            .send(SensorEvent::Error(format!("resume after limit: {}", e)));
+                    }
                 }
                 Ok(UiCommand::Quit) => {
                     let _ = sensor.stop_stream();
@@ -369,7 +514,7 @@ fn ui(f: &mut Frame, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3), // header
+            Constraint::Length(4), // header (2 lines + borders)
             Constraint::Min(8),    // axes
             Constraint::Length(3), // footer
         ])
@@ -378,6 +523,79 @@ fn ui(f: &mut Frame, app: &App) {
     render_header(f, chunks[0], app);
     render_axes(f, chunks[1], app);
     render_footer(f, chunks[2], app);
+    render_popup(f, app);
+}
+
+/// Centered rectangle covering `percent_x` × `percent_y` of `area`.
+fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let popup_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(area);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(popup_rows[1])[1]
+}
+
+fn render_popup(f: &mut Frame, app: &App) {
+    let (title, body, border_color) = match &app.popup {
+        Popup::None => return,
+        Popup::InfoLoading => (
+            " query: CMD_GET_INF (0x2A) ".to_string(),
+            "querying sensor…".to_string(),
+            Color::Cyan,
+        ),
+        Popup::LimitLoading => (
+            " query: CMD_GET_LIMIT (0x2B) ".to_string(),
+            "querying sensor…".to_string(),
+            Color::Cyan,
+        ),
+        Popup::InfoResult(info) => (
+            " response: CMD_GET_INF (0x2A) ".to_string(),
+            format!(
+                "model       : {}\nserial No.  : {}\nfirmware    : {}\noutput rate : {}",
+                info.model, info.serial, info.version, info.output_rate
+            ),
+            Color::Green,
+        ),
+        Popup::LimitResult(limits) => (
+            " response: CMD_GET_LIMIT (0x2B) ".to_string(),
+            format!(
+                "Fx = {:>10.3} N\n\
+                 Fy = {:>10.3} N\n\
+                 Fz = {:>10.3} N\n\
+                 Mx = {:>10.3} N·m\n\
+                 My = {:>10.3} N·m\n\
+                 Mz = {:>10.3} N·m",
+                limits[0], limits[1], limits[2], limits[3], limits[4], limits[5]
+            ),
+            Color::Green,
+        ),
+        Popup::QueryError(s) => (
+            " query failed ".to_string(),
+            s.clone(),
+            Color::Red,
+        ),
+    };
+
+    let area = centered_rect(60, 40, f.area());
+    f.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(title)
+        .title_bottom(" press any key to dismiss ")
+        .border_style(Style::default().fg(border_color));
+    let para = Paragraph::new(body).block(block).wrap(Wrap { trim: false });
+    f.render_widget(para, area);
 }
 
 fn render_header(f: &mut Frame, area: Rect, app: &App) {
@@ -396,31 +614,49 @@ fn render_header(f: &mut Frame, area: Rect, app: &App) {
     } else {
         Style::default().add_modifier(Modifier::DIM)
     };
+    let model = app
+        .info
+        .as_ref()
+        .map(|i| i.model.clone())
+        .unwrap_or_else(|| "—".into());
+    let rated_summary = match app.rated_active {
+        Some(r) => format!("Fxyz={:.0}/{:.0}/{:.0} N Mxyz={:.1}/{:.1}/{:.1} N·m",
+            r[0], r[1], r[2], r[3], r[4], r[5]),
+        None => "—".into(),
+    };
     let dim = Style::default().add_modifier(Modifier::DIM);
-    let lines = vec![Line::from(vec![
+
+    let line1 = Line::from(vec![
         Span::styled("device ", dim),
         Span::raw(app.args.device.clone()),
         Span::raw("  "),
         Span::styled("baud ", dim),
         Span::raw(app.args.baud.to_string()),
         Span::raw("  "),
-        Span::styled("samples ", dim),
-        Span::raw(app.sample_count.to_string()),
+        Span::styled("model ", dim),
+        Span::raw(model),
         Span::raw("  "),
         Span::styled("rate ", dim),
         Span::raw(format!("{:>6.1} Hz", app.rate_hz)),
         Span::raw("  "),
-        Span::styled("lpf ", dim),
-        Span::styled(lpf_value, lpf_style),
-        Span::styled(lpf_state, Style::default().add_modifier(Modifier::DIM)),
+        Span::styled("samples ", dim),
+        Span::raw(app.sample_count.to_string()),
         Span::raw("  "),
         Span::styled("temp ", dim),
         Span::raw(temp),
         Span::raw("  "),
         Span::styled("status ", dim),
         Span::raw(status),
-    ])];
-    let p = Paragraph::new(lines)
+    ]);
+    let line2 = Line::from(vec![
+        Span::styled("lpf ", dim),
+        Span::styled(lpf_value, lpf_style),
+        Span::styled(lpf_state, dim),
+        Span::raw("  "),
+        Span::styled("rated ", dim),
+        Span::raw(rated_summary),
+    ]);
+    let p = Paragraph::new(vec![line1, line2])
         .block(Block::default().borders(Borders::ALL).title("leptrino-tui"));
     f.render_widget(p, area);
 }
@@ -463,7 +699,7 @@ fn render_axes(f: &mut Frame, area: Rect, app: &App) {
         );
         f.render_widget(Paragraph::new(format!("{:>8.0}", values[i])), cols[1]);
 
-        let (si_str, pct) = if let Some(rated) = app.args.rated {
+        let (si_str, pct) = if let Some(rated) = app.rated_active {
             if rated[i] > 0.0 {
                 let v = values[i] / 10_000.0 * rated[i];
                 (
@@ -512,6 +748,10 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
         Span::raw(" clear  "),
         key_chip("r"),
         Span::raw(" restart  "),
+        key_chip("i"),
+        Span::raw(" info  "),
+        key_chip("m"),
+        Span::raw(" limit  "),
         key_chip("l"),
         Span::raw(lpf_label),
         key_chip("+/-"),
