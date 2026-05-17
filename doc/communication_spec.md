@@ -1,9 +1,11 @@
 # Leptrino CFS RS-422 communication spec
 
 This document describes the wire format implemented by `leptrino-protocol`
-and `leptrino`. Authoritative source: `ref/leptrino_cfs_ftsensor_communication_protocol_spec_1_31.pdf`
-and the Leptrino-supplied Linux sample under `ref/サンプルプログラム/Linux/`
-(`main.c`, `rs_comm.c`, `pComResInternal.h`, `pCommon.h`).
+and `leptrino`. Authoritative source: the Leptrino CFS protocol manual
+rev 1.31 and the Leptrino-supplied Linux C sample (`main.c`, `rs_comm.c`,
+`pComResInternal.h`, `pCommon.h`). Those materials are vendor-distributed
+and not redistributed in this repository (the local `ref/` directory is
+gitignored); obtain them directly from Leptrino.
 
 ## Serial settings
 
